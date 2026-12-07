@@ -1,4 +1,5 @@
 import Carbon
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -35,7 +36,39 @@ enum FocusChecks {
         require(!FocusKeys.blocks(kVK_Space, [.maskControl]), "Keep input-source switching available.")
         require(FocusKeys.isSystemEscape(kVK_Escape, [.maskCommand, .maskAlternate]), "Preserve Force Quit.")
         require(FocusKeys.isSystemEscape(kVK_ANSI_Q, [.maskCommand, .maskControl]), "Preserve Lock Screen.")
-        print("Focus clock, duration, and shortcut checks passed.")
+        require(FocusKeys.blocks(kVK_ANSI_Q, [.maskCommand, .maskShift]), "Block the Log Out shortcut during focus.")
+        require(FocusKeys.blocks(kVK_ANSI_Q, [.maskCommand, .maskAlternate, .maskShift]),
+                "Block immediate Log Out during focus.")
+        require(FocusKeys.blocks(kVK_Escape, [.maskCommand, .maskAlternate, .maskShift]),
+                "Block the front-app force-quit chord during focus.")
+
+        let normal = NSWindow.Level.normal.rawValue
+        let modal = NSWindow.Level.modalPanel.rawValue
+        let allowedA = DesktopWindow(pid: 10, ownerName: "A", frame: CGRect(x: 0, y: 0, width: 200, height: 160), level: normal)
+        let allowedB = DesktopWindow(pid: 11, ownerName: "B", frame: CGRect(x: 220, y: 0, width: 180, height: 160), level: normal)
+        let unrelated = DesktopWindow(pid: 12, ownerName: "Unselected", frame: CGRect(x: 110, y: 0, width: 100, height: 110), level: normal)
+        let overlay = DesktopWindow(pid: 13, ownerName: "Lock In", frame: CGRect(x: 0, y: 0, width: 500, height: 400), level: modal)
+        let desktop = FocusDesktop(windows: [overlay, unrelated, allowedA, allowedB], allowedOwners: [10, 11], lockInPID: 13)
+        require(desktop.allowsPointer(at: CGPoint(x: 60, y: 90), overMenuBar: false, allowedAppInFront: true),
+                "Allow input in the first selected app.")
+        require(desktop.allowsPointer(at: CGPoint(x: 250, y: 90), overMenuBar: false, allowedAppInFront: true),
+                "Allow clicking into the second selected app.")
+        require(!desktop.allowsPointer(at: CGPoint(x: 140, y: 90), overMenuBar: false, allowedAppInFront: true),
+                "Block input over an unselected window overlapping a selected app.")
+
+        let mask = desktop.maskRegions(below: modal)
+        require(mask.map(\.revealsApp) == [true, true, false] && mask.last?.frame == unrelated.frame,
+                "Draw approved app holes before covering an unselected foreground window.")
+
+        var shared = FocusClock(seconds: 1)
+        shared.sample(at: 1, focused: desktop.workWindow(for: 10) != nil)
+        shared.sample(at: 1.5, focused: desktop.workWindow(for: 11) != nil)
+        shared.sample(at: 2, focused: desktop.workWindow(for: 12) != nil)
+        require(shared.remaining == 0.5, "Accumulate time across selected apps and pause on an unselected app.")
+        shared.sample(at: 3, focused: desktop.workWindow(for: 10) != nil)
+        shared.sample(at: 3.5, focused: desktop.workWindow(for: 11) != nil)
+        require(shared.remaining == 0, "Complete the session with focus time from both selected apps.")
+        print("Focus clock, duration, shortcuts, and multi-app window checks passed.")
     }
 
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) {

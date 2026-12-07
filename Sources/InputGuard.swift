@@ -4,7 +4,6 @@ import CoreGraphics
 
 enum FocusKeys {
     static let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
-    static let emergency: CGEventFlags = [.maskControl, .maskAlternate, .maskShift]
 
     static func isSystemEscape(_ key: Int, _ flags: CGEventFlags) -> Bool {
         (key == kVK_Escape && flags == [.maskCommand, .maskAlternate]) ||
@@ -19,7 +18,11 @@ enum FocusKeys {
             return flags == [.maskControl]
         case kVK_F3, kVK_F4:
             return flags.isEmpty
-        case kVK_ANSI_H, kVK_ANSI_M, kVK_ANSI_Q:
+        case kVK_ANSI_Q:
+            return flags.contains(.maskCommand) && !isSystemEscape(key, flags)
+        case kVK_Escape:
+            return flags.contains([.maskCommand, .maskAlternate, .maskShift])
+        case kVK_ANSI_H, kVK_ANSI_M:
             return flags == [.maskCommand] || flags == [.maskCommand, .maskAlternate]
         default:
             return false
@@ -32,19 +35,17 @@ final class InputGuard {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var lastInterruption: TimeInterval?
-    private var exitHeldSince: TimeInterval?
     private var blockedKeys = Set<Int>()
     private var blockedButtons = Set<Int64>()
 
     var isEnforcing: () -> Bool = { false }
-    var targetIsFrontmost: () -> Bool = { false }
+    var allowedAppIsFrontmost: () -> Bool = { false }
     var allowsPointerAt: (CGPoint) -> Bool = { _ in false }
-    var onEmergencyExit: () -> Void = {}
     var onFailure: () -> Void = {}
 
     func install() -> Bool {
         let eventTypes: [CGEventType] = [
-            .keyDown, .keyUp, .flagsChanged, .scrollWheel,
+            .keyDown, .keyUp, .scrollWheel,
             .leftMouseDown, .rightMouseDown, .otherMouseDown,
             .leftMouseUp, .rightMouseUp, .otherMouseUp,
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
@@ -88,7 +89,6 @@ final class InputGuard {
     }
 
     func resetInputState() {
-        exitHeldSince = nil
         blockedKeys.removeAll()
         blockedButtons.removeAll()
     }
@@ -97,12 +97,6 @@ final class InputGuard {
         guard let port else { return }
         if !CGEvent.tapIsEnabled(tap: port) {
             recoverTap(at: now)
-        }
-        if let exitHeldSince, now - exitHeldSince >= 3 {
-            self.exitHeldSince = nil
-            if CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Escape)) {
-                onEmergencyExit()
-            }
         }
     }
 
@@ -127,14 +121,12 @@ final class InputGuard {
         }
         let pass = Unmanaged.passUnretained(event)
         guard isEnforcing() else { return pass }
-        let frontmost = targetIsFrontmost()
-
         switch type {
-        case .keyDown, .keyUp, .flagsChanged:
-            return allowsKey(type, event, frontmost: frontmost) ? pass : nil
+        case .keyDown, .keyUp:
+            return allowsKey(type, event) ? pass : nil
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
-            if frontmost && allowsPointerAt(event.location) {
+            if allowsPointerAt(event.location) {
                 blockedButtons.remove(button)
                 return pass
             }
@@ -145,38 +137,26 @@ final class InputGuard {
             return blockedButtons.remove(button) == nil ? pass : nil
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let button = event.getIntegerValueField(.mouseEventButtonNumber)
-            return frontmost && !blockedButtons.contains(button) ? pass : nil
+            return blockedButtons.contains(button) ? nil : pass
         case .scrollWheel:
-            return frontmost && allowsPointerAt(event.location) ? pass : nil
+            return allowsPointerAt(event.location) ? pass : nil
         default:
             return pass
         }
     }
 
-    private func allowsKey(_ type: CGEventType, _ event: CGEvent, frontmost: Bool) -> Bool {
+    private func allowsKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let flags = event.flags.intersection(FocusKeys.modifiers)
         let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
 
-        if type == .flagsChanged {
-            if flags != FocusKeys.emergency { exitHeldSince = nil }
-            return true
-        }
         if type == .keyUp {
-            if key == kVK_Escape { exitHeldSince = nil }
             return blockedKeys.remove(key) == nil
-        }
-        if key == kVK_Escape, flags == FocusKeys.emergency {
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                exitHeldSince = ProcessInfo.processInfo.systemUptime
-            }
-            blockedKeys.insert(key)
-            return false
         }
         if FocusKeys.isSystemEscape(key, flags) {
             blockedKeys.remove(key)
             return true
         }
-        if !frontmost || FocusKeys.blocks(key, flags) {
+        if !allowedAppIsFrontmost() || FocusKeys.blocks(key, flags) {
             blockedKeys.insert(key)
             return false
         }

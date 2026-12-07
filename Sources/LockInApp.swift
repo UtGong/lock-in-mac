@@ -14,16 +14,16 @@ struct SetupView: View {
     @ObservedObject var session: FocusSession
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             header
             countdown
-            appRow
+            appList
             durationRow
             Spacer(minLength: 2)
             controls
         }
         .padding(28)
-        .frame(minWidth: 500, minHeight: 530)
+        .frame(minWidth: 500, minHeight: 576)
         .background(LockInTheme.background)
         .foregroundStyle(LockInTheme.text)
         .environment(\.colorScheme, .dark)
@@ -37,11 +37,8 @@ struct SetupView: View {
                 .foregroundStyle(LockInTheme.background)
                 .background(LockInTheme.accent, in: RoundedRectangle(cornerRadius: 13))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Lock In").font(.system(size: 25, weight: .bold))
-                    .accessibilityAddTraits(.isHeader)
-                Text("Single-app focus").font(.system(size: 13)).foregroundStyle(LockInTheme.secondary)
-            }
+            Text("Lock In").font(.system(size: 25, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
         }
     }
 
@@ -56,7 +53,7 @@ struct SetupView: View {
                     .contentTransition(.numericText())
             }
             Spacer(minLength: 22)
-            Text("Time counts while the chosen app is in front. Locking the screen pauses it.")
+            Text("Time counts while a focus app is in front. Locking the screen pauses it.")
                 .font(.system(size: 13))
                 .foregroundStyle(LockInTheme.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -67,30 +64,47 @@ struct SetupView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(LockInTheme.border))
     }
 
-    private var appRow: some View {
-        HStack(spacing: 12) {
-            if let app = session.selectedApp {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
-                    .resizable().aspectRatio(contentMode: .fit)
-                    .frame(width: 34, height: 34).accessibilityHidden(true)
+    private var appList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Focus apps").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button("Add Apps…", action: session.chooseApps)
+                    .controlSize(.large)
+            }
+            if session.selectedApps.isEmpty {
+                Text("Add at least one app to start.")
+                    .font(.system(size: 13)).foregroundStyle(LockInTheme.secondary)
             } else {
-                Image(systemName: "app.dashed")
-                    .font(.system(size: 23))
-                    .foregroundStyle(LockInTheme.secondary)
-                    .frame(width: 34, height: 34).accessibilityHidden(true)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(session.selectedApps) { app in
+                            HStack(spacing: 9) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: app.url.path))
+                                    .resizable().aspectRatio(contentMode: .fit)
+                                    .frame(width: 25, height: 25)
+                                    .accessibilityHidden(true)
+                                Text(app.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                                Spacer()
+                                Button { session.removeApp(app) } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(LockInTheme.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove \(app.name)")
+                                .accessibilityLabel("Remove \(app.name)")
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 38)
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(3, session.selectedApps.count)) * 38)
+                .background(LockInTheme.card, in: RoundedRectangle(cornerRadius: 10))
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Focus app").font(.system(size: 12)).foregroundStyle(LockInTheme.secondary)
-                Text(session.selectedApp?.name ?? "Choose an app")
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-            }
-            Spacer()
-            Button(session.selectedApp == nil ? "Choose…" : "Change…", action: session.chooseApp)
-                .accessibilityLabel("Choose focus app")
-                .controlSize(.large)
-                .disabled(session.running)
         }
+        .disabled(session.running)
     }
 
     private var durationRow: some View {
@@ -138,11 +152,17 @@ struct SetupView: View {
             .tint(LockInTheme.accent)
             .foregroundStyle(LockInTheme.background)
             .controlSize(.large)
-            .disabled(session.running || session.selectedApp == nil || session.minutes == nil)
+            .disabled(session.running || session.selectedApps.isEmpty || session.minutes == nil)
 
-            Text("Hold Control–Option–Shift–Esc for 3 seconds to end early.")
-                .font(.system(size: 12))
-                .foregroundStyle(LockInTheme.secondary)
+            if session.running {
+                Button("Cancel", action: session.endEarly)
+            } else {
+                Text(session.selectedApps.count > 1
+                     ? "Use Apps in the timer to switch. Select End… to finish early."
+                     : "Select End… in the timer to finish early.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LockInTheme.secondary)
+            }
         }
     }
 }
@@ -153,7 +173,7 @@ final class LockInDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 552),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 614),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = "Lock In"

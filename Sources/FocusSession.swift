@@ -1,13 +1,14 @@
 import AppKit
 import ApplicationServices
 import Combine
-import CoreGraphics
 import UniformTypeIdentifiers
 
-struct AppChoice {
+struct AppChoice: Identifiable, Equatable {
     let url: URL
     let bundleID: String
     let name: String
+
+    var id: String { bundleID }
 
     init?(url: URL) {
         guard url.pathExtension.lowercased() == "app",
@@ -20,31 +21,10 @@ struct AppChoice {
             ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
             ?? url.deletingPathExtension().lastPathComponent
     }
-}
 
-private struct VisibleWindow {
-    let pid: pid_t
-    let owner: String
-    let frame: CGRect
-    let level: Int
-
-    var isWorkWindow: Bool {
-        level == Int(CGWindowLevelForKey(.normalWindow)) && frame.width >= 80 && frame.height >= 60
-    }
-
-    static func current() -> [VisibleWindow] {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
-        return windows.compactMap { window in
-            guard let pid = window[kCGWindowOwnerPID as String] as? NSNumber,
-                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  let level = window[kCGWindowLayer as String] as? Int,
-                  level >= Int(CGWindowLevelForKey(.normalWindow)),
-                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0.01 else { return nil }
-            return VisibleWindow(pid: pid.int32Value, owner: window[kCGWindowOwnerName as String] as? String ?? "",
-                                 frame: frame, level: level)
-        }
+    static func unique(_ choices: [AppChoice]) -> [AppChoice] {
+        var seen = Set<String>()
+        return choices.filter { seen.insert($0.id).inserted }
     }
 }
 
@@ -53,9 +33,7 @@ final class FocusSession: ObservableObject {
     enum Permission {
         case accessibility, inputMonitoring
 
-        var name: String {
-            self == .accessibility ? "Accessibility" : "Input Monitoring"
-        }
+        var name: String { self == .accessibility ? "Accessibility" : "Input Monitoring" }
 
         var settingsURL: URL {
             let pane = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ListenEvent"
@@ -67,19 +45,35 @@ final class FocusSession: ObservableObject {
         case sleep, displaySleep, inactiveUser, lockScreen
     }
 
-    private struct Run {
+    private struct AppOpening {
         let id = UUID()
         let choice: AppChoice
-        var clock: FocusClock
-        var foregroundDeadline: TimeInterval
-        var hasEnteredTarget = false
-        var openInProgress = false
-        var lastOpen: TimeInterval = 0
-        var lastActivation: TimeInterval = 0
-        var target: NSRunningApplication?
+        var deadline: TimeInterval
     }
 
-    @Published private(set) var selectedApp: AppChoice?
+    private struct Run {
+        let apps: [AppChoice]
+        let allowedIDs: Set<String>
+        var clock: FocusClock
+        var engaged = false
+        var opening: AppOpening?
+        var lastAllowedID: String?
+        var nextRefocus: TimeInterval = 0
+        var openingError: String?
+
+        init(apps: [AppChoice], seconds: TimeInterval) {
+            self.apps = apps
+            allowedIDs = Set(apps.map(\.id))
+            clock = FocusClock(seconds: seconds)
+        }
+
+        func allows(_ app: NSRunningApplication) -> Bool {
+            guard let id = app.bundleIdentifier else { return false }
+            return allowedIDs.contains(id)
+        }
+    }
+
+    @Published private(set) var selectedApps: [AppChoice] = []
     @Published var duration = "120"
     @Published private(set) var message: String?
     @Published private(set) var missingPermission: Permission?
@@ -90,58 +84,71 @@ final class FocusSession: ObservableObject {
     private let workspace = NSWorkspace.shared
     private let input = InputGuard()
     private let display = SessionDisplay()
-    private let selfPID = ProcessInfo.processInfo.processIdentifier
+    private let lockInPID = ProcessInfo.processInfo.processIdentifier
     private var run: Run?
     private var timer: Timer?
     private var suspended = Set<Suspension>()
-    private var hiddenApps: [pid_t: NSRunningApplication] = [:]
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var screenObservers: [NSObjectProtocol] = []
-    private var visible: [VisibleWindow] = []
+    private var desktop: FocusDesktop?
     private var lastWindowRead: TimeInterval = 0
 
     var minutes: Int? { FocusDuration.minutes(from: duration) }
 
     init() {
         let defaults = UserDefaults.standard
-        if let location = defaults.string(forKey: "targetPath") {
-            selectedApp = AppChoice(url: URL(fileURLWithPath: location))
+        if let paths = defaults.stringArray(forKey: "targetPaths") {
+            selectedApps = AppChoice.unique(paths.compactMap { AppChoice(url: URL(fileURLWithPath: $0)) })
+        } else if let path = defaults.string(forKey: "targetPath"),
+                  let prior = AppChoice(url: URL(fileURLWithPath: path)) {
+            selectedApps = [prior]
+        } else if let url = workspace.urlForApplication(withBundleIdentifier: "com.microsoft.Word"),
+                  let word = AppChoice(url: url) {
+            selectedApps = [word]
         }
-        if selectedApp == nil, let word = workspace.urlForApplication(withBundleIdentifier: "com.microsoft.Word") {
-            selectedApp = AppChoice(url: word)
-        }
-        if let priorDuration = defaults.string(forKey: "durationMinutes"), FocusDuration.minutes(from: priorDuration) != nil {
-            duration = priorDuration
+        if let prior = defaults.string(forKey: "durationMinutes"), FocusDuration.minutes(from: prior) != nil {
+            duration = prior
         }
         input.isEnforcing = { [weak self] in self?.isEnforcing == true }
-        input.targetIsFrontmost = { [weak self] in self?.targetIsFrontmost == true }
+        input.allowedAppIsFrontmost = { [weak self] in self?.allowedFrontApp != nil }
         input.allowsPointerAt = { [weak self] point in self?.allowsPointer(at: point) == true }
-        input.onEmergencyExit = { [weak self] in
-            self?.finish("Session ended early.", showSettings: false)
-        }
         input.onFailure = { [weak self] in
-            self?.finish("Input protection was interrupted. Your session was released.", showSettings: true)
+            self?.finish("Input protection was interrupted. Your session ended.", showSettings: true)
         }
+        display.onSwitch = { [weak self] choice in self?.open(choice) }
+        display.onEnd = { [weak self] in self?.endEarly() }
     }
 
-    func chooseApp() {
+    func chooseApps() {
         guard !running else { return }
         let chooser = NSOpenPanel()
-        chooser.title = "Choose the app to focus on"
-        chooser.prompt = "Choose App"
+        chooser.title = "Choose focus apps"
+        chooser.prompt = "Add Apps"
         chooser.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         chooser.allowedContentTypes = [.applicationBundle]
-        chooser.allowsMultipleSelection = false
+        chooser.allowsMultipleSelection = true
         chooser.canChooseFiles = true
         chooser.canChooseDirectories = false
-        guard chooser.runModal() == .OK, let url = chooser.url else { return }
-        guard let app = AppChoice(url: url) else {
-            message = "Choose a different installed macOS app."
+        guard chooser.runModal() == .OK else { return }
+        let apps = chooser.urls.compactMap { AppChoice(url: $0) }
+        guard !apps.isEmpty else {
+            message = "Choose an installed macOS app."
             return
         }
-        selectedApp = app
+        selectedApps = AppChoice.unique(selectedApps + apps)
+        saveApps()
         message = nil
-        UserDefaults.standard.set(app.url.path, forKey: "targetPath")
+    }
+
+    func removeApp(_ app: AppChoice) {
+        guard !running else { return }
+        selectedApps.removeAll { $0.id == app.id }
+        saveApps()
+        message = nil
+    }
+
+    private func saveApps() {
+        UserDefaults.standard.set(selectedApps.map(\.url.path), forKey: "targetPaths")
     }
 
     func openPermissionSettings() {
@@ -150,7 +157,7 @@ final class FocusSession: ObservableObject {
     }
 
     func start() {
-        guard run == nil, let selectedApp, let minutes else { return }
+        guard run == nil, let firstApp = selectedApps.first, let minutes else { return }
         message = nil
         missingPermission = nil
         guard AXIsProcessTrusted() else {
@@ -164,30 +171,29 @@ final class FocusSession: ObservableObject {
             return
         }
         UserDefaults.standard.set(String(minutes), forKey: "durationMinutes")
-        run = Run(choice: selectedApp, clock: FocusClock(seconds: TimeInterval(minutes * 60)),
-                  foregroundDeadline: ProcessInfo.processInfo.systemUptime + 15)
+        run = Run(apps: selectedApps, seconds: TimeInterval(minutes * 60))
         observeWorkspace()
         running = true
-        message = "Opening \(selectedApp.name)…"
-        openTarget()
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        message = "Opening \(firstApp.name)…"
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.update() }
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+        open(firstApp)
     }
 
-    func shutDown() {
-        finish(nil, showSettings: false)
-    }
+    func endEarly() { finish("Focus session ended early.", showSettings: false) }
 
-    private var targetIsFrontmost: Bool {
-        guard let target = run?.target, !target.isTerminated else { return false }
-        return workspace.frontmostApplication?.processIdentifier == target.processIdentifier
+    func shutDown() { finish(nil, showSettings: false) }
+
+    private var allowedFrontApp: NSRunningApplication? {
+        guard let run, let app = workspace.frontmostApplication, run.allows(app) else { return nil }
+        return app
     }
 
     private var isEnforcing: Bool {
-        run?.hasEnteredTarget == true && suspended.isEmpty && !systemInFront
+        run?.engaged == true && suspended.isEmpty && !systemInFront
     }
 
     private var systemInFront: Bool {
@@ -205,33 +211,42 @@ final class FocusSession: ObservableObject {
         }
     }
 
-    private func openTarget() {
-        guard let current = run, !current.openInProgress else { return }
-        run?.openInProgress = true
-        run?.lastOpen = ProcessInfo.processInfo.systemUptime
+    private func open(_ app: AppChoice) {
+        guard run?.allowedIDs.contains(app.id) == true else { return }
+        let opening = AppOpening(choice: app, deadline: ProcessInfo.processInfo.systemUptime + 12)
+        run?.opening = opening
+        run?.openingError = nil
+
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         configuration.addsToRecentItems = false
-        if let target = NSRunningApplication.runningApplications(withBundleIdentifier: current.choice.bundleID).first,
+        if let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID).first,
            NSApp.isActive {
-            NSApp.yieldActivation(to: target)
+            NSApp.yieldActivation(to: running)
         }
-        workspace.openApplication(at: current.choice.url, configuration: configuration) { [weak self] app, error in
+        workspace.openApplication(at: app.url, configuration: configuration) { [weak self] application, error in
             DispatchQueue.main.async {
-                guard let self, self.run?.id == current.id else { return }
-                self.run?.openInProgress = false
-                guard let app, error == nil, app.activationPolicy != .prohibited else {
-                    self.finish("Couldn’t open \(current.choice.name). Choose an app with a visible window.", showSettings: true)
-                    return
+                guard let self, self.run?.opening?.id == opening.id else { return }
+                if application == nil || application?.activationPolicy == .prohibited || error != nil {
+                    self.openingFailed(app)
                 }
-                self.run?.target = app
                 self.update()
             }
         }
     }
 
+    private func openingFailed(_ app: AppChoice) {
+        let feedback = "Couldn’t open \(app.name)."
+        if run?.engaged == true {
+            run?.opening = nil
+            run?.openingError = feedback
+        } else {
+            finish(feedback, showSettings: true)
+        }
+    }
+
     private func update() {
-        guard let current = run else { return }
+        guard run != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !suspended.isEmpty || systemInFront {
             run?.clock.sample(at: now, focused: false)
@@ -240,98 +255,89 @@ final class FocusSession: ObservableObject {
         }
 
         input.check(at: now)
-        guard run != nil else { return }
-        if !targetIsFrontmost, now >= current.foregroundDeadline {
-            finish("Couldn’t return to \(current.choice.name). Open it once and try again.", showSettings: true)
-            return
-        }
-        guard let target = current.target, !target.isTerminated else {
-            run?.clock.sample(at: now, focused: false)
-            display.hide()
-            if now - current.lastOpen >= 1 { openTarget() }
-            return
-        }
-
-        let frontmost = targetIsFrontmost
-        if frontmost, !current.hasEnteredTarget {
-            run?.hasEnteredTarget = true
-            settingsWindow?.orderOut(nil)
-            hideOtherApps(than: target.processIdentifier)
-        }
-
-        if frontmost {
-            run?.foregroundDeadline = now + 15
-            refreshWindows(at: now)
-            let working = visible.first { $0.pid == target.processIdentifier && $0.isWorkWindow }
-            run?.clock.sample(at: now, focused: working != nil)
-            guard let clock = run?.clock else { return }
-            if clock.remaining <= 0 {
-                finish("Focus session complete.", showSettings: false)
-                return
+        let front = allowedFrontApp
+        if let front {
+            if run?.engaged == false {
+                run?.engaged = true
+                settingsWindow?.orderOut(nil)
             }
-            display.showTimer(app: current.choice.name, seconds: clock.displaySeconds,
-                              running: working != nil, on: working?.frame)
+            run?.lastAllowedID = front.bundleIdentifier
+            if run?.opening?.choice.id == front.bundleIdentifier { run?.opening = nil }
+        }
+        if let opening = run?.opening, now >= opening.deadline {
+            openingFailed(opening.choice)
+        }
+        guard let current = run, current.engaged else { return }
+
+        refreshDesktop(at: now)
+        let workWindow = front.flatMap { desktop?.workWindow(for: $0.processIdentifier) }
+        run?.clock.sample(at: now, focused: workWindow != nil)
+        guard let updated = run else { return }
+        if updated.clock.remaining <= 0 {
+            finish("Focus session complete.", showSettings: false)
+            return
+        }
+
+        let status: String
+        if let opening = updated.opening {
+            status = "Opening \(opening.choice.name)…"
+        } else if let error = updated.openingError {
+            status = error
+        } else if let front, workWindow != nil {
+            status = current.apps.first { $0.id == front.bundleIdentifier }?.name ?? "Focus time remaining"
+        } else if front != nil {
+            status = "Open a window to continue"
         } else {
-            run?.clock.sample(at: now, focused: false)
-            if current.hasEnteredTarget {
-                display.showShield(app: current.choice.name, seconds: current.clock.displaySeconds)
-            }
-            if now - current.lastOpen >= 2, now > current.foregroundDeadline - 12 {
-                openTarget()
-            } else if now - current.lastActivation >= 0.55, !current.openInProgress {
-                run?.lastActivation = now
-                returnToTarget(target)
-            }
+            status = "Choose a focus app to continue"
+        }
+
+        display.show(apps: current.apps, frontID: front?.bundleIdentifier,
+                     seconds: updated.clock.displaySeconds, status: status,
+                     counting: workWindow != nil, workWindow: workWindow,
+                     regions: desktop?.maskRegions(below: SessionDisplay.maskLevel.rawValue) ?? [])
+
+        if front == nil, current.opening == nil, now >= current.nextRefocus {
+            run?.nextRefocus = now + 0.55
+            refocusLastRunningApp(current)
         }
     }
 
-    private func returnToTarget(_ target: NSRunningApplication) {
-        if target.isHidden { target.unhide() }
-        let applicationElement = AXUIElementCreateApplication(target.processIdentifier)
-        AXUIElementSetMessagingTimeout(applicationElement, 0.1)
-        let result = AXUIElementSetAttributeValue(applicationElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        if result != .success {
-            if NSApp.isActive { NSApp.yieldActivation(to: target) }
-            _ = target.activate(options: [])
+    private func refocusLastRunningApp(_ current: Run) {
+        let running = workspace.runningApplications.filter { !$0.isTerminated && current.allows($0) }
+        guard let app = running.first(where: { $0.bundleIdentifier == current.lastAllowedID }) ?? running.first else {
+            return
         }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        let result = AXUIElementSetAttributeValue(element, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        if result != .success { _ = app.activate(options: []) }
     }
 
-    private func hideOtherApps(than targetPID: pid_t) {
-        for app in workspace.runningApplications { hideApp(app, otherThan: targetPID) }
-    }
-
-    private func hideApp(_ app: NSRunningApplication, otherThan targetPID: pid_t) {
-        let pid = app.processIdentifier
-        guard pid != targetPID, pid != selfPID,
-              app.activationPolicy == .regular, !app.isTerminated, !app.isHidden,
-              !isProtected(app) else { return }
-        if app.hide() { hiddenApps[pid] = app }
-    }
-
-    private func refreshWindows(at now: TimeInterval) {
-        guard now - lastWindowRead >= 0.06 else { return }
-        visible = VisibleWindow.current()
+    private func refreshDesktop(at now: TimeInterval) {
+        guard let run, now - lastWindowRead >= 0.06 else { return }
+        let windows = DesktopWindow.current()
+        var allowedOwners = Set(workspace.runningApplications.filter { run.allows($0) }.map(\.processIdentifier))
+        let front = allowedFrontApp
+        if let front { allowedOwners.insert(front.processIdentifier) }
+        for pid in Set(windows.map(\.pid)).subtracting(allowedOwners) {
+            guard pid != lockInPID, let app = NSRunningApplication(processIdentifier: pid) else { continue }
+            if isProtected(app) || (front != nil && helpsWithInputOrFiles(app)) { allowedOwners.insert(pid) }
+        }
+        desktop = FocusDesktop(windows: windows, allowedOwners: allowedOwners, lockInPID: lockInPID)
         lastWindowRead = now
     }
 
+    private func helpsWithInputOrFiles(_ app: NSRunningApplication) -> Bool {
+        guard let id = app.bundleIdentifier else { return false }
+        return id.hasPrefix("com.apple.inputmethod.") || id == "com.apple.CharacterPaletteIM" ||
+            id.hasPrefix("com.apple.appkit.xpc.openAndSavePanelService")
+    }
+
     private func allowsPointer(at point: CGPoint) -> Bool {
-        guard let targetPID = run?.target?.processIdentifier else { return false }
-        refreshWindows(at: ProcessInfo.processInfo.systemUptime)
-        let overMenuBar = SessionDisplay.menuBarContains(point)
-        for window in visible where window.pid != selfPID && window.frame.contains(point) {
-            if window.pid == targetPID { return true }
-            let layer = window.level
-            if overMenuBar, layer == Int(CGWindowLevelForKey(.mainMenuWindow)) { return true }
-            if window.owner == "Window Server" { continue }
-            if let owner = NSRunningApplication(processIdentifier: window.pid) {
-                let identifier = owner.bundleIdentifier ?? ""
-                if isProtected(owner) || identifier.hasPrefix("com.apple.inputmethod.") ||
-                    identifier == "com.apple.CharacterPaletteIM" ||
-                    identifier.hasPrefix("com.apple.appkit.xpc.openAndSavePanelService") { return true }
-            }
-            return false
-        }
-        return overMenuBar
+        if display.controlsContain(point) { return true }
+        refreshDesktop(at: ProcessInfo.processInfo.systemUptime)
+        return desktop?.allowsPointer(at: point, overMenuBar: SessionDisplay.menuBarContains(point),
+                                      allowedAppInFront: allowedFrontApp != nil) == true
     }
 
     private func finish(_ message: String?, showSettings: Bool) {
@@ -340,39 +346,34 @@ final class FocusSession: ObservableObject {
         timer?.invalidate()
         timer = nil
         input.remove()
-        display.hide()
+        display.reset()
         for (center, observer) in observers { center.removeObserver(observer) }
         for observer in screenObservers { DistributedNotificationCenter.default().removeObserver(observer) }
         observers.removeAll()
         screenObservers.removeAll()
         suspended.removeAll()
-        for app in hiddenApps.values where !app.isTerminated { app.unhide() }
-        hiddenApps.removeAll()
-        visible.removeAll()
+        desktop = nil
+        lastWindowRead = 0
         running = false
         self.message = message
         if showSettings { showSetup() }
     }
 
     func showSetup() {
-        guard !isEnforcing else { return }
+        guard run?.engaged != true else { return }
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func observeWorkspace() {
         let center = workspace.notificationCenter
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification] {
-            observe(center, name: name) { session, notice in
-                let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                if let app, let target = session.run?.target, session.isEnforcing {
-                    if notice.name == NSWorkspace.didActivateApplicationNotification, app != target {
-                        session.run?.clock.sample(at: ProcessInfo.processInfo.systemUptime, focused: false)
-                    }
-                    session.hideApp(app, otherThan: target.processIdentifier)
-                }
-                session.update()
+        observe(center, name: NSWorkspace.didActivateApplicationNotification) { session, notice in
+            if let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               session.run?.allows(app) == false {
+                session.run?.clock.sample(at: ProcessInfo.processInfo.systemUptime, focused: false)
             }
+            session.lastWindowRead = 0
+            session.update()
         }
         observe(center, name: NSWorkspace.activeSpaceDidChangeNotification) { session, _ in
             session.lastWindowRead = 0
@@ -419,7 +420,7 @@ final class FocusSession: ObservableObject {
             input.resetInputState()
         } else {
             suspended.remove(reason)
-            run?.foregroundDeadline = ProcessInfo.processInfo.systemUptime + 15
+            run?.opening?.deadline = ProcessInfo.processInfo.systemUptime + 12
         }
         update()
     }
