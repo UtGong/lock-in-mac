@@ -1,0 +1,26 @@
+name: Build macOS release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check timer and keyboard rules
+        run: bash scripts/check.sh
+      - name: Build and verify the universal app
+        run: bash scripts/build.sh
+      - name: Attach the app to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/Lock-In-macOS.zip --repo "$GITHUB_REPOSITORY"
