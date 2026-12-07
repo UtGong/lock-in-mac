@@ -68,7 +68,19 @@ enum FocusChecks {
         shared.sample(at: 3, focused: desktop.workWindow(for: 10) != nil)
         shared.sample(at: 3.5, focused: desktop.workWindow(for: 11) != nil)
         require(shared.remaining == 0, "Complete the session with focus time from both selected apps.")
-        print("Focus clock, duration, shortcuts, and multi-app window checks passed.")
+
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 6, patchVersion: 0)
+        let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1)
+        let splitSettings = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        require(FocusPermission.deviceControl.settingsName(on: macOS26) == "Accessibility",
+                "Use the Accessibility label on earlier Macs.")
+        require(FocusPermission.deviceControl.settingsName(on: macOS27) == "Device Control and Data Access",
+                "Use the name in macOS 27.0.1 settings.")
+        require(FocusPermission.eventControl.settingsName(on: splitSettings) == "System & App Protection Override",
+                "Identify the device-control setting after the settings split.")
+        require(FocusPermission.inputMonitoring.settingsURL(on: splitSettings)?.query == "Privacy_ListenEvent",
+                "Keep the Input Monitoring link separate.")
+        print("Focus clock, duration, shortcuts, multi-app window, and permission checks passed.")
     }
 
     static func require(_ condition: @autoclosure () -> Bool, _ message: String) {

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Combine
+import CoreGraphics
 import UniformTypeIdentifiers
 
 struct AppChoice: Identifiable, Equatable {
@@ -30,17 +31,6 @@ struct AppChoice: Identifiable, Equatable {
 
 @MainActor
 final class FocusSession: ObservableObject {
-    enum Permission {
-        case accessibility, inputMonitoring
-
-        var name: String { self == .accessibility ? "Accessibility" : "Input Monitoring" }
-
-        var settingsURL: URL {
-            let pane = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ListenEvent"
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
-        }
-    }
-
     private enum Suspension: Hashable {
         case sleep, displaySleep, inactiveUser, lockScreen
     }
@@ -76,7 +66,7 @@ final class FocusSession: ObservableObject {
     @Published private(set) var selectedApps: [AppChoice] = []
     @Published var duration = "120"
     @Published private(set) var message: String?
-    @Published private(set) var missingPermission: Permission?
+    @Published private(set) var missingPermission: FocusPermission?
     @Published private(set) var running = false
 
     weak var settingsWindow: NSWindow?
@@ -94,6 +84,23 @@ final class FocusSession: ObservableObject {
     private var lastWindowRead: TimeInterval = 0
 
     var minutes: Int? { FocusDuration.minutes(from: duration) }
+
+    var permissionName: String? {
+        missingPermission?.settingsName(on: ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
+    var canRevealApp: Bool {
+        let url = Bundle.main.bundleURL
+        return url.pathExtension == "app" && !url.pathComponents.contains("AppTranslocation")
+    }
+
+    var permissionRecovery: String? {
+        guard let permissionName else { return nil }
+        if !canRevealApp {
+            return "Move Lock In.app to Applications in Finder, then reopen it from there and add it under \(permissionName)."
+        }
+        return "If Lock In is already enabled, remove its entry with − and add this copy with +. Then quit and reopen Lock In."
+    }
 
     init() {
         let defaults = UserDefaults.standard
@@ -153,7 +160,36 @@ final class FocusSession: ObservableObject {
 
     func openPermissionSettings() {
         guard let missingPermission else { return }
-        workspace.open(missingPermission.settingsURL)
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        if let url = missingPermission.settingsURL(on: version), workspace.open(url) { return }
+        if let settingsApp = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") {
+            workspace.open(settingsApp)
+        }
+    }
+
+    func revealRunningApp() {
+        guard canRevealApp else { return }
+        workspace.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    func recheckPermission() {
+        guard let missingPermission else { return }
+        let allowed: Bool
+        switch missingPermission {
+        case .deviceControl: allowed = AXIsProcessTrusted()
+        case .eventControl: allowed = AXIsProcessTrusted() && CGPreflightPostEventAccess()
+        case .inputMonitoring: allowed = CGPreflightListenEventAccess()
+        }
+        if allowed {
+            self.missingPermission = nil
+            message = nil
+        }
+    }
+
+    private func showPermission(_ permission: FocusPermission) {
+        missingPermission = permission
+        let pane = permission.settingsName(on: ProcessInfo.processInfo.operatingSystemVersion)
+        message = "Enable this copy of Lock In under \(pane)."
     }
 
     func start() {
@@ -161,13 +197,17 @@ final class FocusSession: ObservableObject {
         message = nil
         missingPermission = nil
         guard AXIsProcessTrusted() else {
-            missingPermission = .accessibility
-            message = "Enable Lock In under Accessibility in System Settings, then click Start Focus again."
+            showPermission(.deviceControl)
             return
         }
         guard input.install() else {
-            missingPermission = .inputMonitoring
-            message = "Enable Lock In under Input Monitoring. Reopen Lock In if macOS asks you to."
+            if !CGPreflightPostEventAccess() {
+                showPermission(.eventControl)
+            } else if !CGPreflightListenEventAccess() {
+                showPermission(.inputMonitoring)
+            } else {
+                message = "macOS couldn’t start the input filter. Quit and reopen Lock In, then try again."
+            }
             return
         }
         UserDefaults.standard.set(String(minutes), forKey: "durationMinutes")

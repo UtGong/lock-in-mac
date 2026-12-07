@@ -6,9 +6,11 @@ Choose the Mac apps you need and set a shared foreground-time goal. Lock In defa
 
 1. Download [Lock-In-macOS.zip](https://github.com/UtGong/lock-in-mac/releases/latest/download/Lock-In-macOS.zip) and unzip it. Move **Lock In.app** to Applications. The build supports Apple silicon and Intel Macs on macOS 14 or later.
 2. Open Lock In, use **Add Apps…** to choose one or more apps, and enter a duration in minutes. Use the one-minute preset to try it.
-3. Click **Start Focus**. Enable **Lock In** in **System Settings → Privacy & Security → Accessibility** on the first run, then click **Start Focus** again. If the app still cannot install its input filter, it will offer to open **Input Monitoring**.
+3. Click **Start Focus** and grant the requested permission under **System Settings → Privacy & Security**. The control setting is called **Accessibility** on earlier macOS versions, **Device Control and Data Access** on macOS 27.0–27.2, and **System & App Protection Override** after the macOS 27.3 split. Click **Start Focus** again after granting access.
 
 The release is signed locally for integrity. If macOS blocks the first launch, go to **System Settings → Privacy & Security** and use **Open Anyway** for Lock In.
+
+If Lock In still asks for access even though its switch is on, quit it and remove that **Lock In** entry from the requested permission pane. Use **+** to add the exact copy in Applications. Enable it, then reopen Lock In. macOS can require a fresh grant after replacing a locally signed build.
 
 ## During a session
 

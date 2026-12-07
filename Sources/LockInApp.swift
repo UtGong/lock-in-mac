@@ -14,15 +14,20 @@ struct SetupView: View {
     @ObservedObject var session: FocusSession
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            header
-            countdown
-            appList
-            durationRow
-            Spacer(minLength: 2)
-            controls
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    countdown
+                    appList
+                    durationRow
+                    Spacer(minLength: 2)
+                    controls
+                }
+                .padding(28)
+                .frame(minHeight: geometry.size.height)
+            }
         }
-        .padding(28)
         .frame(minWidth: 500, minHeight: 576)
         .background(LockInTheme.background)
         .foregroundStyle(LockInTheme.text)
@@ -138,8 +143,17 @@ struct SetupView: View {
                 Text("Enter a whole number from 1 to 1440 minutes.")
                     .font(.system(size: 12)).foregroundStyle(LockInTheme.secondary)
             }
-            if let permission = session.missingPermission {
-                Button("Open \(permission.name) Settings", action: session.openPermissionSettings)
+            if let permissionName = session.permissionName, let recovery = session.permissionRecovery {
+                Text(recovery)
+                    .font(.system(size: 12)).foregroundStyle(LockInTheme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Open Settings", action: session.openPermissionSettings)
+                        .accessibilityLabel("Open \(permissionName) settings")
+                    if session.canRevealApp {
+                        Button("Show App in Finder", action: session.revealRunningApp)
+                    }
+                }
             }
             Button(action: session.start) {
                 Label("Start Focus", systemImage: "play.fill")
@@ -194,6 +208,8 @@ final class LockInDelegate: NSObject, NSApplicationDelegate {
         session.showSetup()
         return false
     }
+
+    func applicationDidBecomeActive(_ notification: Notification) { session.recheckPermission() }
 
     func applicationWillTerminate(_ notification: Notification) { session.shutDown() }
 
